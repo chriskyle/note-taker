@@ -26,7 +26,7 @@ The bundled script is `scripts/notes.py`, relative to this `SKILL.md`. Run it wi
 
 3. During work, edit `NOTES.md` and `TODO.md` directly when the task state changes. Keep both files compact and accurate. Replace stale notes instead of accumulating contradictions.
 
-4. After compaction, a long investigation, or before risky edits, run `resume` again and/or use `rg` over the session files.
+4. After compaction, a long investigation, or before risky edits, run `resume` again and/or use `rg` over the session files. Keep the template's `##` headings so `resume` can prioritize current tasks, blockers, decisions, current understanding, open questions, and corrections. If the view is truncated, check the printed files or use `search` before assuming an item is absent.
 
 5. Do not store hidden reasoning transcripts, user preferences, secrets, or unrelated durable memory. Store only externally useful working context for the current task/session.
 

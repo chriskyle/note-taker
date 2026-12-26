@@ -68,6 +68,17 @@ python skill/scripts/notes.py gc
 
 Use `NOTE_TAKER_ROOT` or `--root` to override the temp base directory.
 
+### Recovering long sessions
+
+`resume` defaults to 24,000 characters **per file**, including section headings and truncation markers. Pass `--max-chars N` to change the limit. A zero limit shows only session metadata and the two file labels.
+
+When a file exceeds the limit, `resume` looks for these `##` headings in priority order.
+
+- `TODO.md` prioritizes Current and Blocked.
+- `NOTES.md` prioritizes Decisions, Current Understanding, Open Questions, and Corrected Assumptions.
+
+These sections share the available space. Long sections keep their opening text and recent complete lines when both fit. Only spare space goes to history such as Done and Findings. With no populated priority sections, `resume` shows the end of the file. Use `search` or open the printed paths to read omitted details. The Markdown files stay intact.
+
 ## Installing As A Codex Skill
 
 Copy `skill/` into your Codex skills directory as `note-taker`. The skill instructions in `skill/SKILL.md` describe when and how the agent should use the bundled script.
