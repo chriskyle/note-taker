@@ -13,6 +13,7 @@ import datetime as dt
 import hashlib
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -47,6 +48,17 @@ TODO_TEMPLATE = """# TODO
 
 ## Done
 """
+
+# Order breaks ties when even a short excerpt from each section won't fit.
+WORKING_SECTIONS = {
+    "TODO.md": ("Current", "Blocked"),
+    "NOTES.md": (
+        "Decisions",
+        "Current Understanding",
+        "Open Questions",
+        "Corrected Assumptions",
+    ),
+}
 
 
 class SessionIdentityError(RuntimeError):
@@ -441,17 +453,112 @@ def _write_atomic(path: Path, text: str) -> None:
 
 
 def _bounded_file_text(path: Path, *, max_chars: int) -> str:
+    if max_chars <= 0:
+        return ""
     if not path.exists():
-        return "(missing)"
+        return "(missing)"[:max_chars]
     text = path.read_text(encoding="utf-8").rstrip()
     if not text:
-        return "(empty)"
+        return "(empty)"[:max_chars]
     if len(text) <= max_chars:
         return text
-    tail = text[-max_chars:] if max_chars else ""
-    if "\n" in tail:
-        tail = tail[tail.find("\n") + 1 :]
-    return f"(truncated to last {max_chars} chars)\n{tail}".rstrip()
+
+    marker = "(truncated)"
+    if max_chars <= len(marker) + 1:
+        return "…"
+    budget = max_chars - len(marker)
+    priorities = WORKING_SECTIONS.get(path.name, ())
+    sections = _markdown_sections(text, priorities)
+    working = {}
+    for name in priorities:
+        if name in sections:
+            working[f"\n## {name}\n"] = sections.pop(name)
+    if not working:
+        tail = _recent_lines(text, budget - 1) or text[-(budget - 1) :]
+        return marker + "\n" + tail
+
+    if sum(len(heading) + len(body) for heading, body in working.items()) > budget:
+        return marker + _working_excerpt(working, budget)
+
+    view = "".join(heading + body for heading, body in working.items())
+    budget -= len(view)
+    # Keep any recent history under its own heading, never under an active task.
+    for name, body in reversed(sections.items()):
+        heading = f"\n## {name}\n"
+        tail = _recent_lines(body, budget - len(heading))
+        if tail:
+            part = heading + tail
+            view += part
+            budget -= len(part)
+    return marker + view
+
+
+def _markdown_sections(text: str, priorities: tuple[str, ...]) -> dict[str, str]:
+    """Collect level-two sections in file order, ignoring headings in code fences."""
+    canonical = {name.casefold(): name for name in priorities}
+    sections: dict[str, list[str]] = {}
+    lines: list[str] = []
+    fence = ""
+    for line in text.splitlines():
+        if fence:
+            stripped = line.strip()
+            if stripped.startswith(fence) and not stripped.strip(fence[0]):
+                fence = ""
+        elif match := re.match(r"^ {0,3}(`{3,}|~{3,})", line):
+            fence = match[1]
+        elif match := re.match(r"^ {0,3}##[ \t]+(.+)", line):
+            name = match[1].strip()
+            lines = sections.setdefault(canonical.get(name.casefold(), name), [])
+            continue
+        lines.append(line)
+    return {
+        name: "\n".join(lines).strip("\n")
+        for name, lines in sections.items()
+        if any(line.strip() for line in lines)
+    }
+
+
+def _working_excerpt(working: dict[str, str], budget: int) -> str:
+    """Reserve up to 16 characters per section before growing any one preview."""
+    previews = {}
+    for heading, body in working.items():
+        room = budget - len(heading)
+        minimum = min(len(body), 16)
+        if room <= 0 or (previews and room < minimum):
+            continue
+        previews[heading] = min(room, minimum)
+        budget = room - previews[heading]
+
+    # Spend the remainder on shorter sections first so unused shares roll over.
+    parts = {}
+    for i, heading in enumerate(sorted(previews, key=lambda key: len(working[key]))):
+        limit = previews[heading] + budget // (len(previews) - i)
+        parts[heading] = _working_lines(working[heading], limit)
+        budget -= len(parts[heading]) - previews[heading]
+    return "".join(heading + parts[heading] for heading in previews)
+
+
+def _working_lines(body: str, limit: int) -> str:
+    """Keep the first line, then recent complete lines and any extra leading lines."""
+    if len(body) <= limit:
+        return body
+    first_end = body.find("\n", 0, limit + 1)
+    if first_end < 0:
+        return body[: limit - 1] + "…"
+    gap = "\n…\n"
+    tail = _recent_lines(body, limit - first_end - len(gap))
+    suffix = gap + tail if tail else ""
+    head = body[: limit - len(suffix) + 1].rpartition("\n")[0]
+    return head.rstrip() + suffix
+
+
+def _recent_lines(text: str, limit: int) -> str:
+    """Only include a line if its start is inside the budget."""
+    if limit <= 0:
+        return ""
+    if len(text) <= limit:
+        return text
+    return text[-limit - 1 :].partition("\n")[2].lstrip("\n")
 
 
 def _line_matches(line: str, query: str) -> bool:

@@ -167,6 +167,195 @@ def test_resume_cli_prints_bounded_context_and_paths(tmp_path: Path) -> None:
     assert "## NOTES.md" in result.stdout
 
 
+def test_resume_keeps_working_context_ahead_of_history(tmp_path: Path) -> None:
+    repo = make_git_repo(tmp_path)
+    session = notes.ensure_session(
+        cwd=repo, env={"CODEX_THREAD_ID": "thread-a"}, base_dir=tmp_path / "notes-root"
+    )
+    todo = (
+        "# TODO\n\n## Current\n- [ ] Fix timeout\n\n## Blocked\n- Waiting on keys\n\n"
+        "## Done\n" + "- [x] Prior task\n" * 60
+    )
+    context = (
+        "# Notes\n\n## Current Understanding\n- Local cache\n\n## Decisions\n- Use SQLite\n\n"
+        "## Findings\n" + "- Trace line 23\n" * 60
+    )
+    session.todo_path.write_text(todo, encoding="utf-8")
+    session.notes_path.write_text(context, encoding="utf-8")
+
+    result = cli(tmp_path, repo, "resume", "--max-chars", "112")
+
+    assert result.returncode == 0, result.stderr
+    tasks, facts = result.stdout.split("## TODO.md\n", 1)[1].split(
+        "\n\n## NOTES.md\n", 1
+    )
+    assert "## Current\n- [ ] Fix timeout" in tasks
+    assert "## Blocked\n- Waiting on keys" in tasks
+    assert "## Current Understanding\n- Local cache" in facts
+    assert "## Decisions\n- Use SQLite" in facts
+    for view in (tasks, facts.removesuffix("\n")):
+        assert "truncated" in view
+        assert len(view) <= 112
+    assert session.todo_path.read_text(encoding="utf-8") == todo
+    assert session.notes_path.read_text(encoding="utf-8") == context
+
+
+def test_long_current_item_leaves_room_for_blocker(tmp_path: Path) -> None:
+    path = tmp_path / "TODO.md"
+    path.write_text(
+        "## Current\n- [ ] Repair parser "
+        + "🧩" * 500
+        + "\n## Blocked\n- Need fixture\n"
+        "## Done\n- [x] Old work\n",
+        encoding="utf-8",
+    )
+
+    view = notes._bounded_file_text(path, max_chars=90)
+
+    assert "## Current\n- [ ] Repair parser" in view
+    assert "## Blocked\n- Need fixture" in view
+    assert "Old work" not in view
+    assert len(view) <= 90
+
+
+def test_history_never_displaces_work_or_appears_as_a_fragment(tmp_path: Path) -> None:
+    path = tmp_path / "TODO.md"
+    path.write_text(
+        "## Current\n- [ ] Fix timeout\n## Blocked\n- Waiting on keys\n## Done\n"
+        + "- [x] Prior task\n" * 20,
+        encoding="utf-8",
+    )
+
+    for limit in range(1, 110):
+        view = notes._bounded_file_text(path, max_chars=limit)
+        assert len(view) <= limit
+        if "## done" in view.lower():
+            assert "- [ ] Fix timeout" in view
+            assert "- Waiting on keys" in view
+            assert "## Done\n- [x] Prior task" in view
+    assert "## Done\n- [x] Prior task" in notes._bounded_file_text(path, max_chars=110)
+
+
+def test_long_decisions_keep_the_first_and_latest_entries(tmp_path: Path) -> None:
+    path = tmp_path / "NOTES.md"
+    path.write_text(
+        "## Decisions\n- Stay offline\n"
+        + "- Detail\n" * 100
+        + "- Disable retries until the cache is ready\n",
+        encoding="utf-8",
+    )
+
+    view = notes._bounded_file_text(path, max_chars=85)
+
+    assert "## Decisions\n- Stay offline" in view
+    assert view.endswith("\n- Disable retries until the cache is ready")
+    assert len(view) <= 85
+
+
+def test_busy_sections_share_space_with_questions_and_corrections(
+    tmp_path: Path,
+) -> None:
+    path = tmp_path / "NOTES.md"
+    path.write_text(
+        "## Current Understanding\n- Retry on timeout\n"
+        + "- detail\n" * 100
+        + "## Findings\n- Trace noise\n## Decisions\n- Use a queue\n"
+        + "- detail\n" * 100
+        + "## Open Questions\n- Max retries?\n## Corrected Assumptions\n- No backoff yet\n",
+        encoding="utf-8",
+    )
+
+    view = notes._bounded_file_text(path, max_chars=180)
+
+    for line in (
+        "- Retry on timeout",
+        "- Use a queue",
+        "- Max retries?",
+        "- No backoff yet",
+    ):
+        assert line in view.splitlines()
+    assert "Trace noise" not in view
+    assert len(view) <= 180
+    assert notes._bounded_file_text(path, max_chars=180) == view
+
+
+def test_resume_recognizes_repeated_headings_but_skips_fenced_examples(
+    tmp_path: Path,
+) -> None:
+    path = tmp_path / "NOTES.md"
+    path.write_text(
+        "## Findings\n```md\n## Decisions\n- Example only\n```\n"
+        + "- log\n" * 100
+        + "## decisions  \n- Pin version\n## Decisions\n- Use offline mode\n"
+        "## Archive\n" + "- old\n" * 100,
+        encoding="utf-8",
+    )
+
+    view = notes._bounded_file_text(path, max_chars=78)
+
+    assert "- Pin version" in view
+    assert "- Use offline mode" in view
+    assert "Example only" not in view
+    assert len(view) <= 78
+
+
+def test_resume_falls_back_to_recent_complete_lines_for_freeform_notes(
+    tmp_path: Path,
+) -> None:
+    path = tmp_path / "NOTES.md"
+    path.write_text(
+        "## Journal\n" + "x" * 200 + "\n- Newest result\n", encoding="utf-8"
+    )
+
+    view = notes._bounded_file_text(path, max_chars=40)
+
+    assert view.endswith("\n- Newest result")
+    assert "x" not in view
+    assert len(view) <= 40
+
+
+@pytest.mark.parametrize("content", [None, " \n", "## Current\n- Fix café\n", "é" * 50])
+def test_resume_respects_even_tiny_limits(tmp_path: Path, content: str | None) -> None:
+    path = tmp_path / "TODO.md"
+    if content is not None:
+        path.write_text(content, encoding="utf-8")
+    full = "(missing)" if content is None else content.rstrip() or "(empty)"
+
+    for limit in range(-1, len(full) + 1):
+        view = notes._bounded_file_text(path, max_chars=limit)
+        assert len(view) <= max(0, limit)
+    assert notes._bounded_file_text(path, max_chars=len(full)) == full
+
+
+def test_resume_isolates_threads_workspaces_and_branches(tmp_path: Path) -> None:
+    repo = make_git_repo(tmp_path)
+    (tmp_path / "other").mkdir()
+    other_repo = make_git_repo(tmp_path / "other")
+    session = notes.ensure_session(
+        cwd=repo, env={"CODEX_THREAD_ID": "thread-a"}, base_dir=tmp_path / "notes-root"
+    )
+    session.todo_path.write_text(
+        "## Current\n- Private task\n## Done\n" + "x" * 500, encoding="utf-8"
+    )
+    session.notes_path.write_text(
+        "## Decisions\n- Private choice\n## Findings\n" + "y" * 500, encoding="utf-8"
+    )
+    args = ("resume", "--max-chars", "80")
+    original = cli(tmp_path, repo, *args)
+    other_thread = cli(tmp_path, repo, *args, env={"CODEX_THREAD_ID": "thread-b"})
+    other_workspace = cli(tmp_path, other_repo, *args)
+    run_git(repo, "checkout", "-b", "feature")
+    other_branch = cli(tmp_path, repo, *args)
+
+    assert original.returncode == 0, original.stderr
+    assert "Private task" in original.stdout
+    assert "Private choice" in original.stdout
+    for result in (other_thread, other_workspace, other_branch):
+        assert result.returncode == 0, result.stderr
+        assert "Private task" not in result.stdout
+        assert "Private choice" not in result.stdout
+
+
 def test_search_cli_searches_notes_and_todo(tmp_path: Path) -> None:
     repo = make_git_repo(tmp_path)
     session = notes.ensure_session(
